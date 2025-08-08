@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gomoku AI — Local (Strong AI)</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; margin: 12px; text-align:center; }
+  #boardWrap { display:inline-block; touch-action: manipulation; }
+  canvas { background:#f8f0d8; border:2px solid #333; border-radius:6px; }
+  .controls { margin-top:10px; display:flex; gap:8px; justify-content:center; flex-wrap:wrap;}
+  button, select { padding:8px 12px; font-size:16px; }
+  #status { margin-top:10px; min-height:20px; }
+  @media (max-width:600px){ canvas{ width:95vw; height:95vw; } }
+</style>
+</head>
+<body>
+<h2>Gomoku — Chơi vs AI (local, rất mạnh)</h2>
+<div id="boardWrap">
+  <canvas id="board" width="600" height="600"></canvas>
+</div>
+<div class="controls">
+  <button id="resetBtn">Reset</button>
+  <label>AI time (ms):
+    <select id="timeSel">
+      <option value="500">500</option>
+      <option value="1000">1000</option>
+      <option value="2000" selected>2000</option>
+      <option value="3500">3500</option>
+      <option value="6000">6000</option>
+    </select>
+  </label>
+  <label>AI plays first:
+    <input type="checkbox" id="aiFirst" />
+  </label>
+</div>
+<div id="status"></div>
+<script>
+/* ---------- Config ---------- */
+const SIZE = 15;
+const WIN = 5;
+const EMPTY = 0;
+const AI_PLAYER = 1; // black (AI)
+const HUMAN = 2;     // white (human)
+let AI_TIME_LIMIT_MS = 2000; // default (can be changed with select)
+
+/* ---------- Canvas UI ---------- */
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+let cw = canvas.width, ch = canvas.height;
+let cell = cw / (SIZE + 1);
+let offset = cell/2;
+function resizeCanvas() {
+  // keep square - canvas CSS will handle responsive but internal coords fixed to 600
+  cw = canvas.width; ch = canvas.height;
+  cell = cw / (SIZE + 1);
+  offset = cell/2;
+  draw();
+}
+window.addEventListener('resize', resizeCanvas);
+
+let board = Array.from({length:SIZE}, ()=>Array(SIZE).fill(EMPTY));
+let lastMove = null;
+let gameOver = false;
+const status = document.getElementById('status');
+
+function draw() {
+  ctx.clearRect(0,0,cw,ch);
+  // lines
+  ctx.strokeStyle = "#333";
+  ctx.lineWidth = 1;
+  for(let i=0;i<SIZE;i++){
+    ctx.beginPath();
+    ctx.moveTo(offset, offset + i*cell);
+    ctx.lineTo(offset + (SIZE-1)*cell, offset + i*cell);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(offset + i*cell, offset);
+    ctx.lineTo(offset + i*cell, offset + (SIZE-1)*cell);
+    ctx.stroke();
+  }
+  // stars (hub)
+  const hubs = [3,7,11];
+  hubs.forEach(h=>{
+    ctx.beginPath();
+    ctx.arc(offset + h*cell, offset + h*cell, Math.max(3, cell*0.06), 0, Math.PI*2);
+    ctx.fillStyle="#333"; ctx.fill();
+  });
+  // stones
+  for(let y=0;y<SIZE;y++){
+    for(let x=0;x<SIZE;x++){
+      if(board[y][x]===AI_PLAYER) drawStone(x,y,'#000');
+      if(board[y][x]===HUMAN) drawStone(x,y,'#fff','#000');
+    }
+  }
+  // last move highlight
+  if(lastMove){
+    ctx.strokeStyle = "red"; ctx.lineWidth = 2;
+    ctx.strokeRect(offset + lastMove.x*cell - cell/2 + 2, offset + lastMove.y*cell - cell/2 + 2, cell-4, cell-4);
+  }
+}
+
+function drawStone(x,y,fill,stroke){
+  ctx.beginPath();
+  ctx.arc(offset + x*cell, offset + y*cell, cell*0.42, 0, Math.PI*2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if(stroke){
+    ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke();
+  }
+}
+
+/* ---------- Input handling ---------- */
+function canvasPosToCell(evt){
+  const rect = canvas.getBoundingClientRect();
+  const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+  const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+  const x = Math.floor((clientX - rect.left) / (rect.width) * cw / cell + 0.0001 - 0.5);
+  const y = Math.floor((clientY - rect.top) / (rect.height) * ch / cell + 0.0001 - 0.5);
+  return {x: clamp(x,0,SIZE-1), y: clamp(y,0,SIZE-1)};
+}
+canvas.addEventListener('click', onBoardClick);
+canvas.addEventListener('touchstart', function(e){ e.preventDefault(); onBoardClick(e); }, {passive:false});
+
+function onBoardClick(e){
+  if(gameOver) return;
+  if(aiThinking) return;
+  const {x,y} = canvasPosToCell(e);
+  if(board[y][x] !== EMPTY) return;
+  placeMove(x,y,HUMAN);
+  if(checkWin(x,y,HUMAN)){ endGame('Bạn thắng!'); return; }
+  // ask worker for AI move
+  startAiTurn();
+}
+
+/* ---------- Utils ---------- */
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+function copyBoard(b){ return b.map(r=>r.slice()); }
+
+/* ---------- Game flow ---------- */
+const resetBtn = document.getElementById('resetBtn');
+const timeSel = document.getElementById('timeSel');
+const aiFirstCheck = document.getElementById('aiFirst');
+resetBtn.addEventListener('click', resetGame);
+timeSel.addEventListener('change', ()=>{ AI_TIME_LIMIT_MS = parseInt(timeSel.value); });
+aiFirstCheck.addEventListener('change', ()=>{ /* no immediate effect */ });
+
+function resetGame(){
+  board = Array.from({length:SIZE}, ()=>Array(SIZE).fill(EMPTY));
+  lastMove = null; gameOver = false; setStatus('');
+  draw();
+  if(aiWorker) aiWorker.postMessage({type:'reset'});
+  // if AI-first selected, AI plays
+  if(aiFirstCheck.checked){
+    setTimeout(()=> startAiTurn(), 200);
+  }
+}
+
+/* ---------- Win check (fast) ---------- */
+function checkWin(x,y,player){
+  for(const [dx,dy] of [[1,0],[0,1],[1,1],[1,-1]]){
+    let cnt=1;
+    let nx=x+dx, ny=y+dy;
+    while(inBounds(nx,ny) && board[ny][nx]===player){ cnt++; nx+=dx; ny+=dy; }
+    nx=x-dx; ny=y-dy;
+    while(inBounds(nx,ny) && board[ny][nx]===player){ cnt++; nx-=dx; ny-=dy; }
+    if(cnt>=WIN) return true;
+  }
+  return false;
+}
+function inBounds(x,y){ return x>=0 && x<SIZE && y>=0 && y<SIZE; }
+function placeMove(x,y,player){
+  board[y][x] = player; lastMove = {x,y}; draw();
+}
+
+/* ---------- Status ---------- */
+function setStatus(txt){ status.textContent = txt; }
+
+/* ---------- AI in Web Worker (inline) ---------- */
+let aiWorker = null;
+let aiThinking = false;
+
+function createWorker(){
+  if(aiWorker) aiWorker.terminate();
+  const workerCode = `
+  // Worker: Implements Gomoku AI (Negamax + Alpha-Beta + iterative deepening + Zobrist)
+  const SIZE = ${SIZE};
+  const WIN = ${WIN};
+  const EMPTY = 0;
+  const AI = ${AI_PLAYER};
+  const HUMAN = ${HUMAN};
+  const DIRS = [[1,0],[0,1],[1,1],[1,-1]];
+  const SCORES = {
+    FIVE: 10000000,
+    OPEN_FOUR: 1000000,
+    CLOSED_FOUR: 100000,
+    OPEN_THREE: 10000,
+    CLOSED_THREE: 1000,
+    OPEN_TWO: 100,
+    CLOSED_TWO: 10
+  };
+  // Zobrist
+  const zobrist = (()=>{
+    const rand32 = ()=> Math.floor(Math.random()*0x100000000) >>> 0;
+    const table = new Array(SIZE);
+    for(let y=0;y<SIZE;y++){
+      table[y]=new Array(SIZE);
+      for(let x=0;x<SIZE;x++){
+        table[y][x]=[rand32(), rand32()];
+      }
+    }
+    let turnHash = rand32();
+    return {table, turnHash};
+  })();
+
+  let timeLimit = 2000;
+  let board = null;
+  let startTime = 0;
+  let globalTT = new Map();
+
+  function boardKey(b){
+    // simple Zobrist hash
+    let h = 0 >>> 0;
+    for(let y=0;y<SIZE;y++) for(let x=0;x<SIZE;x++){
+      const v = b[y][x];
+      if(v===1) h ^= zobrist.table[y][x][0];
+      else if(v===2) h ^= zobrist.table[y][x][1];
+    }
+    return (h>>>0).toString();
+  }
+
+  function inBounds(x,y){ return x>=0 && x<SIZE && y>=0 && y<SIZE; }
+  function isWinAt(b,x,y,player){
+    for(const [dx,dy] of DIRS){
+      let cnt=1, nx=x+dx, ny=y+dy;
+      while(inBounds(nx,ny) && b[ny][nx]===player){ cnt++; nx+=dx; ny+=dy; }
+      nx=x-dx; ny=y-dy;
+      while(inBounds(nx,ny) && b[ny][nx]===player){ cnt++; nx-=dx; ny-=dy; }
+      if(cnt>=WIN) return true;
+    }
+    return false;
+  }
+
+  function legalMoves(b, radius=2){
+    const occ=[];
+    for(let y=0;y<SIZE;y++) for(let x=0;x<SIZE;x++) if(b[y][x]!=EMPTY) occ.push([x,y]);
+    if(occ.length===0) return [[Math.floor(SIZE/2),Math.floor(SIZE/2)]];
+    const s = new Set();
+    for(const [x,y] of occ){
+      for(let dx=-radius; dx<=radius; dx++) for(let dy=-radius; dy<=radius; dy++){
+        const nx=x+dx, ny=y+dy;
+        if(inBounds(nx,ny) && b[ny][nx]===EMPTY) s.add(nx+','+ny);
+      }
+    }
+    return Array.from(s).map(t=> t.split(',').map(Number));
+  }
+
+  // evaluation (pattern-based)
+  function evaluateFor(b, player){
+    let sc = 0;
+    for(let y=0;y<SIZE;y++) for(let x=0;x<SIZE;x++){
+      if(b[y][x]!==player) continue;
+      for(const [dx,dy] of DIRS){
+        let count=1, blocks=0;
+        let fx=x+dx, fy=y+dy;
+        while(inBounds(fx,fy) && b[fy][fx]===player){ count++; fx+=dx; fy+=dy; }
+        if(!inBounds(fx,fy) || b[fy][fx]!==0) blocks++;
+        let bx=x-dx, by=y-dy;
+        while(inBounds(bx,by) && b[by][bx]===player){ count++; bx-=dx; by-=dy; }
+        if(!inBounds(bx,by) || b[by][bx]!==0) blocks++;
+        if(count>=5) sc += SCORES.FIVE;
+        else if(count===4) sc += (blocks===0?SCORES.OPEN_FOUR:SCORES.CLOSED_FOUR);
+        else if(count===3) sc += (blocks===0?SCORES.OPEN_THREE:SCORES.CLOSED_THREE);
+        else if(count===2) sc += (blocks===0?SCORES.OPEN_TWO:SCORES.CLOSED_TWO);
+      }
+    }
+    return sc;
+  }
+
+  function evaluate(b, player){
+    const opp = (player===AI)?HUMAN:AI;
+    return evaluateFor(b, player) - evaluateFor(b, opp);
+  }
+
+  function timeUp(){ return (Date.now() - startTime) > timeLimit; }
+
+  // Negamax with alpha-beta, iterative deepening
+  function negamax(b, depth, alpha, beta, player){
+    if(timeUp()) return 0;
+    const key = boardKey(b) + '|' + depth + '|' + player;
+    if(globalTT.has(key)) return globalTT.get(key);
+    if(depth===0) { const v = evaluate(b, AI); globalTT.set(key,v); return v; }
+    let moves = legalMoves(b);
+    // order moves heuristically
+    const scored = [];
+    for(const [x,y] of moves){
+      b[y][x]=player;
+      if(isWinAt(b,x,y,player)){ b[y][x]=0; globalTT.set(key, SCORES.FIVE); return SCORES.FIVE; }
+      const s = evaluate(b, AI);
+      b[y][x]=0;
+      scored.push([s,[x,y]]);
+    }
+    scored.sort((a,b)=>b[0]-a[0]);
+    for(const [,mv] of scored){
+      const [x,y]=mv;
+      b[y][x]=player;
+      const val = -negamax(b, depth-1, -beta, -alpha, (player===AI)?HUMAN:AI);
+      b[y][x]=0;
+      if(val > alpha) alpha = val;
+      if(alpha >= beta) break;
+      if(timeUp()) break;
+    }
+    globalTT.set(key, alpha);
+    return alpha;
+  }
+
+  function chooseMove(rootBoard, millis){
+    timeLimit = millis;
+    startTime = Date.now();
+    globalTT = new Map();
+    const moves = legalMoves(rootBoard);
+    // initial ordering
+    const scored = [];
+    for(const [x,y] of moves){
+      rootBoard[y][x]=AI;
+      const s = evaluate(rootBoard, AI);
+      rootBoard[y][x]=0;
+      scored.push([s,[x,y]]);
+    }
+    scored.sort((a,b)=>b[0]-a[0]);
+    const orderedMoves = scored.map(s=>s[1]);
+    let bestMove = orderedMoves[Math.floor(Math.random()*orderedMoves.length)];
+    let bestScore = -1e9;
+    // iterative deepening
+    const maxDepth = 5; // keep moderate; iterative will stop if time up
+    for(let depth=1; depth<=maxDepth; depth++){
+      if(timeUp()) break;
+      for(const mv of orderedMoves){
+        if(timeUp()) break;
+        const [x,y] = mv;
+        rootBoard[y][x]=AI;
+        if(isWinAt(rootBoard,x,y,AI)){
+          rootBoard[y][x]=0;
+          return mv;
+        }
+        const val = -negamax(rootBoard, depth-1, -1e12, 1e12, HUMAN);
+        rootBoard[y][x]=0;
+        if(timeUp()) break;
+        if(val > bestScore){ bestScore = val; bestMove = mv; }
+      }
+      // continue deeper if time permits
+    }
+    return bestMove;
+  }
+
+  onmessage = function(e){
+    const msg = e.data;
+    if(msg.type==='setTime') timeLimit = msg.ms;
+    else if(msg.type==='reset') { board = null; }
+    else if(msg.type==='compute'){
+      board = msg.board;
+      const move = chooseMove(board, msg.ms);
+      postMessage({type:'move', move: move});
+    }
+  };
+  `;
+  const blob = new Blob([workerCode], {type:'application/javascript'});
+  aiWorker = new Worker(URL.createObjectURL(blob));
+  aiWorker.onmessage = function(e){
+    const msg = e.data;
+    if(msg.type==='move'){
+      aiThinking = false;
+      if(!msg.move){ setStatus('AI không tìm được nước đi — hòa?'); return; }
+      const [ax,ay] = msg.move;
+      placeMove(ax,ay,AI_PLAYER);
+      if(checkWin(ax,ay,AI_PLAYER)){ endGame('AI thắng!'); return; }
+      setStatus('');
+    }
+  };
+}
+createWorker();
+
+/* ---------- Start AI turn ---------- */
+function startAiTurn(){
+  if(gameOver) return;
+  aiThinking = true;
+  setStatus('AI đang nghĩ...');
+  // send board to worker
+  if(!aiWorker) createWorker();
+  aiWorker.postMessage({type:'setTime', ms: AI_TIME_LIMIT_MS});
+  aiWorker.postMessage({type:'compute', board: copyBoard(board), ms: AI_TIME_LIMIT_MS});
+  // timeout safety: if worker doesn't respond in time, clear flag
+  setTimeout(()=>{ if(aiThinking){ aiThinking=false; setStatus('AI time out'); } }, AI_TIME_LIMIT_MS + 500);
+}
+
+/* ---------- End game ---------- */
+function endGame(msg){
+  gameOver = true;
+  setStatus(msg);
+  alert(msg);
+}
+
+/* ---------- Init ---------- */
+AI_TIME_LIMIT_MS = parseInt(timeSel.value);
+resizeCanvas();
+resetGame();
+</script>
+</body>
+</html>
